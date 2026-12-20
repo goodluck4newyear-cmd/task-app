@@ -187,8 +187,9 @@ const REPEATS = { none: 'なし', daily: '毎日', weekdays: '平日（月〜金
 /* ---------- state ---------- */
 const S = { tasks: {}, routines: {}, sections: null, tab: 'today', view: today() };
 const LS = '{{LSKEY}}';
-try { const raw = localStorage.getItem(LS); if (raw) { const d = JSON.parse(raw); S.tasks = d.tasks || {}; S.routines = d.routines || {}; S.sections = d.sections || null; } } catch (e) {}
-const saveLocal = () => { try { localStorage.setItem(LS, JSON.stringify({ tasks: S.tasks, routines: S.routines, sections: S.sections })); if (saveFailed) { saveFailed = false; showOff(); } } catch (e) { saveFailed = true; showOff(); } };
+let lastSaved = null;
+try { const raw = localStorage.getItem(LS); if (raw) { const d = JSON.parse(raw); lastSaved = raw; S.tasks = d.tasks || {}; S.routines = d.routines || {}; S.sections = d.sections || null; } } catch (e) {}
+const saveLocal = () => { try { const str = JSON.stringify({ tasks: S.tasks, routines: S.routines, sections: S.sections }); if (str === lastSaved) return; localStorage.setItem(LS, str); const first = lastSaved === null; lastSaved = str; if (saveFailed) { saveFailed = false; showOff(); } if (!first && typeof cloudMark === 'function') { setMeta({ cloudEdit: Date.now() }); cloudMark(); } } catch (e) { saveFailed = true; showOff(); } };
 const sections = () => (S.sections || DEFAULT_SECTIONS).slice().sort((a, b) => a.start - b.start || a.end - b.end);
 
 /* ---------- storage: everything stays on this iPhone (localStorage; backups in IndexedDB) ---------- */
@@ -247,7 +248,7 @@ async function restoreBackup(bid) {
 /* ---------- export / import (JSON file; also accepts text copied from the old claude.ai version) ---------- */
 const fmtYmd = ms => { const d = new Date(ms); return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate(); };
 const exportNote = () => { const m = getMeta(); return m.lastExport ? '最後に書き出した日: ' + fmtYmd(m.lastExport) + '。' : 'まだ書き出していません。'; };
-const needExport = () => { if (!hasData()) return false; const m = getMeta(); const since = m.lastExport || m.firstUse || 0; return Date.now() - since >= 7 * 864e5; };
+const needExport = () => { if (!hasData()) return false; const m = getMeta(); if (m.cloudToken && !m.cloudError && m.cloudAt && Date.now() - m.cloudAt < 7 * 864e5) return false; const since = m.lastExport || m.firstUse || 0; return Date.now() - since >= 7 * 864e5; };
 async function exportFile() {
   const body = JSON.stringify({ app: 'tc-lite', kind: LS, version: 1, exportedAt: new Date().toISOString(), ...snapshot() }, null, 1);
   const name = '{{FILEPREFIX}}_' + today() + '.json';
@@ -278,6 +279,92 @@ async function importText(text, btn) {
   toast('読み込みました（タスク' + nT + '件・リピート' + nR + '件）'); renderAll();
 }
 
+
+/* ---------- cloud backup: a private GitHub repository (only the owner can read it) ----------
+   Every change is sent a few seconds later; changes made with no signal are sent once the signal returns.
+   Each send is a commit, so GitHub keeps every earlier version too. */
+const CLOUD_OWNER = (location.hostname.match(/^([^.]+)\.github\.io$/) || [])[1] || '';
+const CLOUD_REPO = 'task-backup', CLOUD_FILE = '{{CLOUDFILE}}';
+const CLOUD_API = 'https://api.github.com/repos/' + CLOUD_OWNER + '/' + CLOUD_REPO + '/contents/' + CLOUD_FILE;
+const cloudToken = () => getMeta().cloudToken || '';
+let cloudT = null, cloudBusy = false, cloudMsg = '';
+function cloudMark() { if (!cloudToken()) return; setMeta({ cloudDirty: true }); clearTimeout(cloudT); cloudT = setTimeout(cloudPush, 5000); }
+const b64 = str => { const u = new TextEncoder().encode(str); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+const cloudHeaders = () => ({ Authorization: 'Bearer ' + cloudToken(), Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' });
+async function cloudSha() {
+  const r = await fetch(CLOUD_API + '?t=' + Date.now(), { headers: cloudHeaders(), cache: 'no-store' });
+  if (r.status === 404) return null;
+  if (!r.ok) throw r;
+  return (await r.json()).sha;
+}
+function cloudFail(r) {
+  const st = r && r.status;
+  cloudMsg = st === 401 ? 'GitHubの鍵（トークン）が無効か、期限が切れています。新しい鍵を入れ直してください。'
+    : st === 403 || st === 404 ? 'バックアップ用のリポジトリに書き込めません。リポジトリ名と鍵の権限を確認してください。'
+    : navigator.onLine === false || !st ? '' : 'クラウドに保存できませんでした（' + st + '）。あとでもう一度送ります。';
+  if (cloudMsg) setMeta({ cloudError: cloudMsg }); 
+}
+async function cloudPush(force) {
+  clearTimeout(cloudT);
+  if (!cloudToken() || cloudBusy || !getMeta().cloudDirty) return false;
+  if (!hasData() && force !== true) { setMeta({ cloudDirty: false }); return false; } // never overwrite the cloud copy with an empty app by itself
+  if (navigator.onLine === false) return false;
+  cloudBusy = true;
+  try {
+    const at = Date.now();
+    const body = JSON.stringify({ app: 'tc-lite', kind: LS, version: 1, exportedAt: new Date(at).toISOString(), ...snapshot() }, null, 1);
+    for (let i = 0; i < 2; i++) {
+      let sha = getMeta().cloudSha;
+      if (sha === undefined || i) sha = await cloudSha();
+      const r = await fetch(CLOUD_API, { method: 'PUT', headers: { ...cloudHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: 'バックアップ ' + fmtAt(at), content: b64(body), ...(sha ? { sha } : {}) }) });
+      if (r.ok) { const j = await r.json(); setMeta({ cloudSha: j.content.sha, cloudAt: at, cloudError: '' }); cloudMsg = '';
+        if (getMeta().cloudEdit <= at) setMeta({ cloudDirty: false }); else cloudT = setTimeout(cloudPush, 5000);
+        if (S.tab === 'settings' || S.tab === 'today') refreshCloud(); return true; }
+      if (r.status !== 409 && r.status !== 422) { cloudFail(r); break; }
+    }
+  } catch (e) { cloudFail(e instanceof Response ? e : null); }
+  finally { cloudBusy = false; }
+  refreshCloud();
+  if (getMeta().cloudDirty && !getMeta().cloudError) cloudT = setTimeout(cloudPush, 60000);
+  return false;
+}
+async function cloudPull() {
+  const r = await fetch(CLOUD_API + '?t=' + Date.now(), { headers: { ...cloudHeaders(), Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' });
+  if (r.status === 404) throw new Error('none');
+  if (!r.ok) { cloudFail(r); throw new Error('http'); }
+  return r.text();
+}
+const cloudState = () => {
+  const m = getMeta();
+  if (!m.cloudToken) return { on: false, text: 'まだ設定していません。設定すると、変更のたびに自動でクラウド（あなただけが見られるGitHubの非公開リポジトリ）に保存します。' };
+  if (m.cloudError) return { on: true, bad: true, text: m.cloudError };
+  const last = m.cloudAt ? '最後に保存: ' + fmtAt(m.cloudAt) : 'まだ保存していません';
+  return { on: true, text: last + (m.cloudDirty ? '（未送信の変更あり。電波があるときに自動で送ります）' : '（最新の状態を保存済み）') };
+};
+function refreshCloud() { const el = $('cloudSt'); if (el) { const c = cloudState(); el.textContent = c.text; el.style.color = c.bad ? 'var(--warn)' : ''; } else if (S.tab === 'today' && $('sheet').hidden) renderAll(); }
+addEventListener('online', () => { if (getMeta().cloudDirty) cloudPush(); });
+
+async function cloudSetup(tok) {
+  if (!/^(github_pat_|ghp_)\w+$/.test(tok)) { toast('鍵の形が正しくありません。github_pat_ で始まる鍵を貼り付けてください'); return; }
+  if (navigator.onLine === false) { toast('電波がつながってから設定してください'); return; }
+  toast('確認しています…');
+  try {
+    const h = { Authorization: 'Bearer ' + tok, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+    const rr = await fetch('https://api.github.com/repos/' + CLOUD_OWNER + '/' + CLOUD_REPO, { headers: h, cache: 'no-store' });
+    if (rr.status === 401) { toast('鍵が無効です。もう一度確認してください'); return; }
+    if (!rr.ok) { toast('リポジトリ「' + CLOUD_REPO + '」が見つかりません。作成と鍵の設定を確認してください'); return; }
+    const repo = await rr.json();
+    if (!repo.private) { toast('リポジトリ「' + CLOUD_REPO + '」が公開になっています。非公開にしてから設定してください'); return; }
+    if (repo.permissions && !repo.permissions.push) { toast('鍵に書き込みの権限がありません（Contents: Read and write が必要です）'); return; }
+    const fr = await fetch(CLOUD_API + '?t=' + Date.now(), { headers: h, cache: 'no-store' });
+    const exists = fr.ok, sha = exists ? (await fr.json()).sha : null;
+    setMeta({ cloudToken: tok, cloudSha: sha, cloudError: '', cloudAt: 0 });
+    if (exists && !hasData()) { setMeta({ cloudDirty: false }); toast('設定しました。クラウドに前のデータがあります。「クラウドから戻す」で戻せます'); renderAll(); return; }
+    setMeta({ cloudDirty: true, cloudEdit: Date.now() }); renderAll();
+    const ok = await cloudPush(); toast(ok ? '設定しました。いまのデータをクラウドに保存しました' : '設定しましたが、保存に失敗しました。設定タブの表示を確認してください'); renderAll();
+  } catch (e) { toast('確認できませんでした。電波を確認してください'); }
+}
 /* ---------- startup ---------- */
 function startup() {
   if (!getMeta().firstUse) setMeta({ firstUse: Date.now() });
@@ -285,6 +372,7 @@ function startup() {
   autoCarry();
   Object.values(S.tasks).filter(t => t.deleted && t.date < today() && (t.routineDate || t.date) < today()).forEach(t => delete S.tasks[t.id]);
   saveLocal();
+  if (getMeta().cloudDirty) setTimeout(cloudPush, 2000);
   const m = getMeta();
   if (hasData() && (!m.lastBackup || Date.now() - m.lastBackup >= 7 * 864e5)) setTimeout(() => makeBackup('週1回の自動控え').then(ok => { if (ok) { bkCache.t = 0; if (S.tab === 'settings') renderAll(); } }), 3000);
 }
@@ -406,7 +494,8 @@ function renderToday() {
     const r = runAny, el = Date.now() - r.startedAt, pct = r.est ? Math.min(100, el / (r.est * 6e4) * 100) : 100;
     html += `<div class="run"><div style="flex:1"><div style="display:flex;gap:8px"><span class="n">${esc(r.title)}</span><span class="t" id="runT">${durS(el)}</span></div><div class="pb"><i id="runP" style="width:${pct}%"></i></div></div><button class="pl on" data-play="${esc(r.id)}" aria-label="終了"><i>■</i></button></div>`;
   }
-  if (p.isToday && needExport()) html += `<div class="carry"><span>1週間以上、書き出していません。iPhoneの故障や機種変更に備えて、ファイルに書き出しておきましょう。</span><button id="exGo">書き出す</button></div>`;
+  if (p.isToday && getMeta().cloudToken && getMeta().cloudError) html += `<div class="carry" style="color:var(--warn)"><span>クラウドへのバックアップが止まっています。</span><button id="cloudGo">確認</button></div>`;
+  else if (p.isToday && needExport()) html += `<div class="carry"><span>1週間以上、書き出していません。iPhoneの故障や機種変更に備えて、ファイルに書き出しておきましょう。</span><button id="exGo">書き出す</button></div>`;
   let any = false;
   p.groups.forEach(g => {
     if (!g.tasks.length) return;
@@ -471,6 +560,11 @@ function renderSettings() {
     <div class="pad" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="secAdd">＋ セクションを追加</button><button class="btn2" id="secReset">初期設定に戻す</button></div>
     <div class="dh">バックアップ</div><div id="bkList" class="pad" style="color:var(--sub);font-size:14px">読み込み中…</div>
     <p class="note" style="padding-bottom:8px">週に1回、開いたときに自動で控えを作り、新しい4回分を残します。控えはこのiPhoneの中にあります。</p>
+    <div class="dh">クラウドに自動バックアップ</div>
+    <p class="note" id="cloudSt" style="padding-bottom:4px${cloudState().bad ? ';color:var(--warn)' : ''}">${esc(cloudState().text)}</p>
+    ${cloudToken() ? `<div class="pad" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="cloudNow">今すぐ保存</button><button class="btn2" id="cloudRestore">クラウドから戻す</button><button class="btn2" id="cloudOff">鍵を外す</button></div>`
+      : `<div class="pad"><input id="cloudKey" type="password" autocomplete="off" placeholder="GitHubの鍵（github_pat_…）を貼り付け" style="width:100%;background:var(--chip);border-radius:8px;padding:10px"><div style="padding-top:8px"><button class="btn" id="cloudSet">保存して始める</button></div></div>`}
+    <p class="note" style="padding-bottom:8px">保存先: GitHubの非公開リポジトリ「${esc(CLOUD_REPO)}」の ${esc(CLOUD_FILE)}。iPhoneが壊れたときは、新しいiPhoneでこのアプリを開き、同じ鍵を入れて「クラウドから戻す」を押すと元に戻ります。</p>
     <div class="dh">書き出し・読み込み</div>
     <div class="pad" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="exBtn">ファイルに書き出す</button><button class="btn2" id="imFileBtn">ファイルから読み込む</button><input type="file" id="imFile" accept=".json,application/json,text/plain" hidden></div>
     <p class="note" style="padding-bottom:8px">${esc(exportNote())}書き出したファイルは「ファイル」アプリやGoogleドライブに保存できます。iPhoneをなくしたときや機種変更のときは、そのファイルを読み込めば元に戻ります。</p>
@@ -722,6 +816,16 @@ $('main').addEventListener('click', e => {
     restoreBackup(rs.dataset.restore).then(() => { toast('控えの状態に戻しました'); bkCache.t = 0; renderAll(); }).catch(() => { toast('戻せませんでした。データは変わっていません'); rs.disabled = false; });
   }
   if (id === 'exGo' || id === 'exBtn') exportFile();
+  if (id === 'cloudGo') { S.tab = 'settings'; renderAll(); }
+  if (id === 'cloudSet') cloudSetup($('cloudKey').value.trim());
+  if (id === 'cloudNow') { if (navigator.onLine === false) { toast('電波がつながってから送ります'); return; } setMeta({ cloudDirty: true, cloudEdit: Date.now(), cloudError: '' }); toast('保存しています…'); cloudPush(true).then(ok => toast(ok ? 'クラウドに保存しました' : '保存できませんでした')); }
+  if (id === 'cloudOff') { const bt = e.target.closest('button'); if (!bt.dataset.sure) { bt.dataset.sure = '1'; bt.textContent = '本当に外す？'; setTimeout(() => { if (bt.isConnected) { delete bt.dataset.sure; bt.textContent = '鍵を外す'; } }, 4000); return; } setMeta({ cloudToken: '', cloudError: '', cloudDirty: false, cloudSha: undefined }); toast('鍵を外しました。クラウドへの保存を止めました'); renderAll(); }
+  if (id === 'cloudRestore') {
+    const bt = e.target.closest('button');
+    if (!bt.dataset.sure) { bt.dataset.sure = '1'; bt.textContent = '今のデータを置き換える？'; bt.style.background = 'var(--warn)'; bt.style.color = '#fff'; setTimeout(() => { if (bt.isConnected) { delete bt.dataset.sure; bt.textContent = 'クラウドから戻す'; bt.style.background = ''; bt.style.color = ''; } }, 4000); return; }
+    bt.disabled = true; toast('クラウドから読み込んでいます…');
+    cloudPull().then(t => importText(t, null)).catch(err => { toast(err.message === 'none' ? 'クラウドにまだデータがありません' : '読み込めませんでした。電波と鍵を確認してください'); refreshCloud(); }).finally(() => { if (bt.isConnected) bt.disabled = false; });
+  }
   if (id === 'imFileBtn') $('imFile').click();
   if (id === 'imTxtBtn') { const v = $('imTxt').value.trim(); if (!v) { toast('先に貼り付けてください'); return; } importText(v, e.target.closest('button')); }
   if (id === 'secReset') { putSections(DEFAULT_SECTIONS.map(s => ({ ...s }))); renderAll(); toast('初期設定に戻しました'); }
