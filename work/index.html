@@ -21,12 +21,12 @@
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%}
-html{background:var(--bar)}
+html{background:var(--bar);overflow:hidden;overscroll-behavior:none}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,"Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;overflow-x:clip;-webkit-tap-highlight-color:transparent}
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 input,select,textarea{font:inherit;font-size:16px;color:var(--ink);background:transparent;border:0}
-.app{display:flex;flex-direction:column;height:100vh;height:100dvh}
+.app{display:flex;flex-direction:column;position:fixed;inset:0;overflow:hidden}
 header{background:var(--bar);color:var(--barink);padding:calc(env(safe-area-inset-top) + 6px) 8px 6px;display:grid;grid-template-columns:48px 1fr 48px;align-items:center;flex:none}
 header .ttl{text-align:center;font-weight:600;line-height:1.25}
 header .ttl small{display:block;font-size:15px;font-weight:600}
